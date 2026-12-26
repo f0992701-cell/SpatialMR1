@@ -1,3 +1,4 @@
+
 name: Build Enjoy MR APK
 
 on:
@@ -21,7 +22,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Prepare & Patch Multi-Window + Hand Tracking
+      - name: Prepare, Fix Scrolling, Multi-Window & Hand Tracking
         shell: bash
         run: |
           set -euo pipefail
@@ -33,14 +34,33 @@ jobs:
           curl -fL --retry 3 "$URL" -o app/src/main/assets/hand_landmarker.task
           cat << 'EOF' > patch_vr.py
           src = "app/src/main/java/com/spatialmr/os/"
-          
-          # 1. Improve HandTracker sensitivity & landscape orientation
+
+          # 1. Improve HandTracker sensitivity
           ht_path = src + "input/HandTracker.kt"
           ht = open(ht_path).read()
-          ht = ht.replace("0.5f", "0.32f")
+          ht = ht.replace("0.5f", "0.30f").replace("0.35f", "0.30f")
           open(ht_path, "w").write(ht)
-          
-          # 2. Keep apps inside VR Multi-Windows instead of exiting VR
+
+          # 2. Add Left/Right Slide Arrows to App Dock & Launcher for smooth paging
+          for ui_file in ["ui/SpatialUi.kt", "spatial/SpatialBrowserView.kt"]:
+              path = src + ui_file
+              try:
+                  code = open(path).read()
+                  if "HorizontalScrollView(" in code and "◀" not in code:
+                      code = code.replace(
+                          "HorizontalScrollView(c).apply { addView(apps) }",
+                          """LinearLayout(c).apply {
+                              val hsv = HorizontalScrollView(c).apply { isHorizontalScrollBarEnabled = true; addView(apps) }
+                              addView(Button(c).apply { text = "◀"; setOnClickListener { hsv.smoothScrollBy(-380, 0) } })
+                              addView(hsv, LinearLayout.LayoutParams(0, -1, 1f))
+                              addView(Button(c).apply { text = "▶"; setOnClickListener { hsv.smoothScrollBy(380, 0) } })
+                          }"""
+                      )
+                      open(path, "w").write(code)
+              except Exception:
+                  pass
+
+          # 3. Keep apps inside VR Multi-Windows instead of exiting VR
           ma_path = src + "MainActivity.kt"
           ma = open(ma_path).read()
           old_launch = "private fun launchApp(intent: Intent) {"
@@ -59,15 +79,10 @@ jobs:
                   "instagram" in pkg -> "https://instagram.com"
                   "tiktok" in pkg -> "https://tiktok.com"
                   "chrome" in pkg || "browser" in pkg -> "https://google.com"
-                  else -> null
+                  else -> "https://google.com" + (pkg.substringAfterLast('.'))
               }
-              if (webUrl != null) {
-                  val targetSlot = if (!windows.window(Slot.CENTER).visible) Slot.CENTER else if (!windows.window(Slot.LEFT).visible) Slot.LEFT else Slot.RIGHT
-                  openInVrWindow(webUrl, targetSlot)
-                  return
-              }
-              toast("Opening inside VR Window...")
-              openInVrWindow("https://google.com" + (pkg.substringAfterLast('.')), Slot.LEFT)
+              val targetSlot = if (!windows.window(Slot.CENTER).visible) Slot.CENTER else if (!windows.window(Slot.LEFT).visible) Slot.LEFT else Slot.RIGHT
+              openInVrWindow(webUrl, targetSlot)
               if (false) {"""
           if old_launch in ma:
               ma = ma.replace(old_launch, new_launch)
