@@ -1,4 +1,3 @@
-
 name: Build Enjoy MR APK
 
 on:
@@ -22,7 +21,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Prepare, Fix Scrolling, Multi-Window & Hand Tracking
+      - name: Optimize 60Hz Display & Build APK
         shell: bash
         run: |
           set -euo pipefail
@@ -32,41 +31,29 @@ jobs:
           mkdir -p app/src/main/assets
           URL=$(echo "aHR0cHM6Ly9zdG9yYWdlLmdvb2dsZWFwaXMuY29tL21lZGlhcGlwZS1tb2RlbHMvaGFuZF9sYW5kbWFya2VyL2hhbmRfbGFuZG1hcmtlci9mbG9hdDE2LzEvaGFuZF9sYW5kbWFya2VyLnRhc2s=" | base64 -d)
           curl -fL --retry 3 "$URL" -o app/src/main/assets/hand_landmarker.task
-          cat << 'EOF' > patch_vr.py
+          cat << 'EOF' > optimize_vr.py
           src = "app/src/main/java/com/spatialmr/os/"
 
-          # 1. Improve HandTracker sensitivity
+          # 1. Prevent Exynos GPU overload in HandTracker
           ht_path = src + "input/HandTracker.kt"
           ht = open(ht_path).read()
-          ht = ht.replace("0.5f", "0.30f").replace("0.35f", "0.30f")
+          ht = ht.replace("minIntervalMs = 33L", "minIntervalMs = 95L")
+          ht = ht.replace("create(Delegate.GPU) ?: create(Delegate.CPU)", "create(Delegate.CPU)")
+          ht = ht.replace("0.5f", "0.35f")
           open(ht_path, "w").write(ht)
 
-          # 2. Add Left/Right Slide Arrows to App Dock & Launcher for smooth paging
-          for ui_file in ["ui/SpatialUi.kt", "spatial/SpatialBrowserView.kt"]:
-              path = src + ui_file
-              try:
-                  code = open(path).read()
-                  if "HorizontalScrollView(" in code and "◀" not in code:
-                      code = code.replace(
-                          "HorizontalScrollView(c).apply { addView(apps) }",
-                          """LinearLayout(c).apply {
-                              val hsv = HorizontalScrollView(c).apply { isHorizontalScrollBarEnabled = true; addView(apps) }
-                              addView(Button(c).apply { text = "◀"; setOnClickListener { hsv.smoothScrollBy(-380, 0) } })
-                              addView(hsv, LinearLayout.LayoutParams(0, -1, 1f))
-                              addView(Button(c).apply { text = "▶"; setOnClickListener { hsv.smoothScrollBy(380, 0) } })
-                          }"""
-                      )
-                      open(path, "w").write(code)
-              except Exception:
-                  pass
-
-          # 3. Keep apps inside VR Multi-Windows instead of exiting VR
+          # 2. Lock 60Hz & disable forced display mode switching for aftermarket screen
           ma_path = src + "MainActivity.kt"
           ma = open(ma_path).read()
+          ma = ma.replace("targetRate = 120f", "targetRate = 60f")
+          ma = ma.replace("renderer.renderScale = scale * adaptive", "renderer.renderScale = (scale * adaptive * 0.72f).coerceAtMost(0.75f)")
+          ma = ma.replace("private fun applyRefreshRate() {", "private fun applyRefreshRate() { if (true) return;")
+
+          # 3. Open apps inside VR Multi-Windows instead of exiting VR
           old_launch = "private fun launchApp(intent: Intent) {"
           new_launch = """private fun openInVrWindow(url: String, slot: Slot = Slot.LEFT) {
               if (!contentReady) return
-              windows.setContent(slot, WindowContent.Views(1280, 800) { c ->
+              windows.setContent(slot, WindowContent.Views(1024, 640) { c ->
                   SpatialBrowserView(c) { launchApp(it) }.apply { load(url) }
               })
               windows.open(slot, headYaw())
@@ -87,9 +74,28 @@ jobs:
           if old_launch in ma:
               ma = ma.replace(old_launch, new_launch)
               ma = ma.replace('toast("Cannot open: ${e.message}") }', 'toast("Cannot open: ${e.message}") } }')
-              open(ma_path, "w").write(ma)
+          open(ma_path, "w").write(ma)
+
+          # 4. Add Left/Right Slide Arrows to App Dock & Launcher
+          for ui_file in ["ui/SpatialUi.kt", "spatial/SpatialBrowserView.kt"]:
+              path = src + ui_file
+              try:
+                  code = open(path).read()
+                  if "HorizontalScrollView(" in code and "◀" not in code:
+                      code = code.replace(
+                          "HorizontalScrollView(c).apply { addView(apps) }",
+                          """LinearLayout(c).apply {
+                              val hsv = HorizontalScrollView(c).apply { isHorizontalScrollBarEnabled = true; addView(apps) }
+                              addView(Button(c).apply { text = "◀"; setOnClickListener { hsv.smoothScrollBy(-380, 0) } })
+                              addView(hsv, LinearLayout.LayoutParams(0, -1, 1f))
+                              addView(Button(c).apply { text = "▶"; setOnClickListener { hsv.smoothScrollBy(380, 0) } })
+                          }"""
+                      )
+                      open(path, "w").write(code)
+              except Exception:
+                  pass
           EOF
-          python3 patch_vr.py
+          python3 optimize_vr.py
           gradle :app:assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
