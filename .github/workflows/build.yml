@@ -9,7 +9,6 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Extract Project & Download AI Model
         run: |
           unzip -o SpatialMR_Complete.zip
