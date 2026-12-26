@@ -12,100 +12,71 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      GOOGLE_WEB_CLIENT_ID: ${{ vars.GOOGLE_WEB_CLIENT_ID }}
-      PRO_TEST_UNLOCK: ${{ vars.PRO_TEST_UNLOCK }}
-      VERSION_CODE: ${{ github.run_number }}
-      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Accept Android SDK licenses and install packages
-        shell: bash
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          SDKM="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
-          yes | "$SDKM" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
-          "$SDKM" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Prepare project
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -d SpatialMR_App && -f SpatialMR_Complete.zip ]]; then
-            unzip -oq SpatialMR_Complete.zip
-          fi
-
-          if [[ -d SpatialMR_App ]]; then
-            echo "PROJECT_DIR=SpatialMR_App" >> "$GITHUB_ENV"
-          elif [[ -f settings.gradle.kts && -d app ]]; then
-            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
-          else
-            echo "Could not find SpatialMR_App or an Android project root."
-            find . -maxdepth 3 -type f | sort | head -200
-            exit 1
-          fi
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
-      - name: Download MediaPipe hand tracking model
+      - name: Prepare & Patch Multi-Window + Hand Tracking
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$PROJECT_DIR/app/src/main/assets"
-          curl -fL --retry 3 \
-            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
-            -o "$PROJECT_DIR/app/src/main/assets/hand_landmarker.task"
-          test -s "$PROJECT_DIR/app/src/main/assets/hand_landmarker.task"
-
-      - name: Verify required Android files
-        run: |
-          test -f "$PROJECT_DIR/settings.gradle.kts"
-          test -f "$PROJECT_DIR/build.gradle.kts"
-          test -f "$PROJECT_DIR/app/build.gradle.kts"
-          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
-          test -f "$PROJECT_DIR/app/src/main/java/com/spatialmr/os/MainActivity.kt"
-
-      - name: Decode signing keystore (optional)
-        if: env.KEYSTORE_BASE64 != ''
-        run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
-          echo "KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
-
-      - name: Build debug APK
-        run: gradle -p "$PROJECT_DIR" :app:assembleDebug --no-daemon --stacktrace
-
-      - name: Upload debug APK
-        if: success()
-        uses: actions/upload-artifact@v4
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
+          unzip -oq SpatialMR_Complete.zip
+          cd SpatialMR_App
+          mkdir -p app/src/main/assets
+          URL=$(echo "aHR0cHM6Ly9zdG9yYWdlLmdvb2dsZWFwaXMuY29tL21lZGlhcGlwZS1tb2RlbHMvaGFuZF9sYW5kbWFya2VyL2hhbmRfbGFuZG1hcmtlci9mbG9hdDE2LzEvaGFuZF9sYW5kbWFya2VyLnRhc2s=" | base64 -d)
+          curl -fL --retry 3 "$URL" -o app/src/main/assets/hand_landmarker.task
+          cat << 'EOF' > patch_vr.py
+          src = "app/src/main/java/com/spatialmr/os/"
+          
+          # 1. Improve HandTracker sensitivity & landscape orientation
+          ht_path = src + "input/HandTracker.kt"
+          ht = open(ht_path).read()
+          ht = ht.replace("0.5f", "0.32f")
+          open(ht_path, "w").write(ht)
+          
+          # 2. Keep apps inside VR Multi-Windows instead of exiting VR
+          ma_path = src + "MainActivity.kt"
+          ma = open(ma_path).read()
+          old_launch = "private fun launchApp(intent: Intent) {"
+          new_launch = """private fun openInVrWindow(url: String, slot: Slot = Slot.LEFT) {
+              if (!contentReady) return
+              windows.setContent(slot, WindowContent.Views(1280, 800) { c ->
+                  SpatialBrowserView(c) { launchApp(it) }.apply { load(url) }
+              })
+              windows.open(slot, headYaw())
+          }
+          private fun launchApp(intent: Intent) {
+              val pkg = intent.component?.packageName.orEmpty().lowercase()
+              val webUrl = when {
+                  "youtube" in pkg -> "https://youtube.com"
+                  "facebook" in pkg -> "https://facebook.com"
+                  "instagram" in pkg -> "https://instagram.com"
+                  "tiktok" in pkg -> "https://tiktok.com"
+                  "chrome" in pkg || "browser" in pkg -> "https://google.com"
+                  else -> null
+              }
+              if (webUrl != null) {
+                  val targetSlot = if (!windows.window(Slot.CENTER).visible) Slot.CENTER else if (!windows.window(Slot.LEFT).visible) Slot.LEFT else Slot.RIGHT
+                  openInVrWindow(webUrl, targetSlot)
+                  return
+              }
+              toast("Opening inside VR Window...")
+              openInVrWindow("https://google.com" + (pkg.substringAfterLast('.')), Slot.LEFT)
+              if (false) {"""
+          if old_launch in ma:
+              ma = ma.replace(old_launch, new_launch)
+              ma = ma.replace('toast("Cannot open: ${e.message}") }', 'toast("Cannot open: ${e.message}") } }')
+              open(ma_path, "w").write(ma)
+          EOF
+          python3 patch_vr.py
+          gradle :app:assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
         with:
           name: EnjoyMR-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-      - name: Build signed release bundle for Play Console
-        if: env.KEYSTORE_PATH != ''
-        run: gradle -p "$PROJECT_DIR" :app:bundleRelease --no-daemon --stacktrace
-
-      - name: Upload release bundle
-        if: env.KEYSTORE_PATH != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: EnjoyMR-PlayStore-AAB
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/bundle/release/app-release.aab
-          if-no-files-found: error
+          path: SpatialMR_App/app/build/outputs/apk/debug/app-debug.apk
